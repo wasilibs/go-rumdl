@@ -4,7 +4,7 @@ const (
 	// renovate: github.com/wasilibs/go-prettier
 	verGoPrettier = "v3.9.4"
 	// renovate: github.com/wasilibs/go-shellcheck
-	verGoShellcheck = "v0.11.1"
+	verGoShellcheck = "v0.12.0"
 	// renovate: github.com/golang/tools
 	verGoTools = "v0.53.0"
 	// renovate: github.com/mvdan/sh
