@@ -1,218 +1,255 @@
 diff --git a/src/code_block_tools/executor.rs b/src/code_block_tools/executor.rs
-index 4414d3a1..cdbbd78d 100644
+index 969af2d..78d3934 100644
 --- a/src/code_block_tools/executor.rs
 +++ b/src/code_block_tools/executor.rs
-@@ -5,12 +5,77 @@
- 
+@@ -5,12 +5,21 @@
+
  use super::config::ToolDefinition;
++#[cfg(not(target_os = "wasi"))]
+ use super::wait;
  use std::collections::HashMap;
-+use std::sync::{Arc, Mutex};
 +#[cfg(not(target_os = "wasi"))]
  use std::io::{Read, Write};
+ use std::path::PathBuf;
 +#[cfg(not(target_os = "wasi"))]
  use std::process::{Command, Stdio};
--use std::sync::{Arc, Mutex};
+ use std::sync::{Arc, LazyLock, Mutex};
 +#[cfg(not(target_os = "wasi"))]
  use std::thread;
+-use std::time::{Duration, SystemTime};
 +#[cfg(not(target_os = "wasi"))]
- use std::time::{Duration, Instant};
- 
-+// Because WASI does not include process spawning, we define a custom ABI for it.
++use std::time::Duration;
++use std::time::SystemTime;
++
 +#[cfg(target_os = "wasi")]
-+mod host {
-+    #[link(wasm_import_module = "rumdl")]
-+    unsafe extern "C" {
-+        /// Returns non-zero if a tool with the given name is available.
-+        pub fn check_tool_exists(name_ptr: *const u8, name_len: usize) -> i32;
-+
-+        /// Executes a tool, passing `args` (each framed as a u32 LE length
-+        /// followed by that many bytes) and `stdin`.
-+        ///
-+        /// The host writes the captured stdout/stderr into guest memory it
-+        /// allocates via [`rumdl_wasm_alloc`], storing the pointer and length
-+        /// at the provided out-params. Returns the tool's exit code.
-+        #[allow(clippy::too_many_arguments)]
-+        pub fn execute_tool(
-+            name_ptr: *const u8,
-+            name_len: usize,
-+            args_ptr: *const u8,
-+            args_len: usize,
-+            stdin_ptr: *const u8,
-+            stdin_len: usize,
-+            timeout_ms: u64,
-+            out_stdout_ptr: *mut usize,
-+            out_stdout_len: *mut usize,
-+            out_stderr_ptr: *mut usize,
-+            out_stderr_len: *mut usize,
-+        ) -> i32;
-+    }
-+}
-+
-+/// Allocates `len` bytes in guest linear memory for the host to fill.
-+///
-+/// Called by the WASI host (not from Rust) to return tool output. The matching
-+/// free happens in the guest in [`read_host_string`] after the bytes have been copied out.
-+#[cfg(target_os = "wasi")]
-+#[unsafe(no_mangle)]
-+pub extern "C" fn rumdl_wasm_alloc(len: usize) -> *mut u8 {
-+    if len == 0 {
-+        return std::ptr::NonNull::<u8>::dangling().as_ptr();
-+    }
-+    // SAFETY: len > 0, align 1 is always valid for u8.
-+    unsafe { std::alloc::alloc(std::alloc::Layout::from_size_align_unchecked(len, 1)) }
-+}
-+
-+/// Copies a host-allocated `[ptr, len)` byte range into an owned String and
-+/// frees the allocation made by [`rumdl_wasm_alloc`].
-+#[cfg(target_os = "wasi")]
-+fn read_host_string(ptr: usize, len: usize) -> String {
-+    if ptr == 0 || len == 0 {
-+        return String::new();
-+    }
-+    // SAFETY: the host allocated [ptr, len) via rumdl_wasm_alloc (align 1).
-+    unsafe {
-+        let slice = std::slice::from_raw_parts(ptr as *const u8, len);
-+        let s = String::from_utf8_lossy(slice).into_owned();
-+        std::alloc::dealloc(ptr as *mut u8, std::alloc::Layout::from_size_align_unchecked(len, 1));
-+        s
-+    }
-+}
-+
- /// Result of executing a tool.
- #[derive(Debug, Clone)]
- pub struct ToolOutput {
-@@ -121,15 +186,20 @@ impl ToolExecutor {
-                 .is_ok_and(|s| s.success())
-         }
- 
--        #[cfg(not(any(unix, windows)))]
++mod host;
+
+ /// Ignores `SIGPIPE` process-wide for as long as any instance is alive.
+@@ -305,4 +314,5 @@ impl ToolExecutor {
+
+     /// Record that a tool had to be killed at its timeout.
++    #[cfg(not(target_os = "wasi"))]
+     fn record_timeout(&self, tool_name: &str) {
+         *self
+@@ -315,4 +325,5 @@ impl ToolExecutor {
+
+     /// Forget a tool's timeouts, after it exited without needing to be killed.
++    #[cfg(not(target_os = "wasi"))]
+     fn clear_timeouts(&self, tool_name: &str) {
+         self.timeout_counts.lock().unwrap().remove(&self.timeout_key(tool_name));
+@@ -344,4 +355,9 @@ impl ToolExecutor {
+     /// Check if a tool binary exists where `Command::new` would look for it.
+     fn check_tool_exists(&self, tool_name: &str) -> bool {
 +        #[cfg(target_os = "wasi")]
 +        {
-+            !tool_name.is_empty() && unsafe { host::check_tool_exists(tool_name.as_ptr(), tool_name.len()) != 0 }
++            host::available(tool_name)
 +        }
-+
-+        #[cfg(not(any(unix, windows, target_os = "wasi")))]
-         {
--            // WASM and other platforms: external tools not available
-+            // Other WASM and platforms without process support: tools unavailable
-             let _ = tool_name;
-             false
++        #[cfg(not(target_os = "wasi"))]
+         self.resolve_binary(tool_name).is_some()
+     }
+@@ -405,4 +421,25 @@ impl ToolExecutor {
          }
-     }
- 
--    /// Execute a tool with the given input.
-+    /// Execute a tool with the given input by spawning a child process.
-     ///
-     /// # Arguments
-     /// * `tool_def` - Tool definition with command and arguments
-@@ -139,6 +209,7 @@ impl ToolExecutor {
-     ///
-     /// # Returns
-     /// Tool output on success, or an error.
+
++        #[cfg(target_os = "wasi")]
++        {
++            if let Some(state) = &self.run_state {
++                state.record_execution();
++            }
++            host::execute(tool_def, input, is_format_mode, effective_timeout_ms)
++        }
++        #[cfg(not(target_os = "wasi"))]
++        self.execute_process(tool_def, input, is_format_mode, effective_timeout_ms)
++    }
++
 +    #[cfg(not(target_os = "wasi"))]
-     pub fn execute(
-         &self,
-         tool_def: &ToolDefinition,
-@@ -254,6 +325,87 @@ impl ToolExecutor {
-         })
-     }
- 
-+    /// Execute a tool with the given input by delegating to the WASI host.
-+    ///
-+    /// # Arguments
-+    /// * `tool_def` - Tool definition with command and arguments
-+    /// * `input` - Content to pass via stdin
-+    /// * `is_format_mode` - Whether to use format_args (true) or lint_args (false)
-+    /// * `timeout_ms` - Optional timeout override
-+    ///
-+    /// # Returns
-+    /// Tool output on success, or an error.
-+    #[cfg(target_os = "wasi")]
-+    pub fn execute(
++    fn execute_process(
 +        &self,
 +        tool_def: &ToolDefinition,
 +        input: &str,
 +        is_format_mode: bool,
-+        timeout_ms: Option<u64>,
++        effective_timeout_ms: u64,
 +    ) -> Result<ToolOutput, ExecutorError> {
-+        if tool_def.command.is_empty() {
-+            return Err(ExecutorError::ExecutionFailed {
-+                tool: "unknown".to_string(),
-+                message: "Empty command".to_string(),
-+            });
-+        }
-+
 +        let tool_name = &tool_def.command[0];
 +
-+        // Check tool availability (lazy, cached)
-+        if !self.is_tool_available(tool_name) {
-+            return Err(ExecutorError::ToolNotFound {
-+                tool: tool_name.clone(),
-+            });
-+        }
-+
-+        let extra_args = if is_format_mode {
-+            &tool_def.format_args
-+        } else {
-+            &tool_def.lint_args
-+        };
-+        let stdin_input = if tool_def.stdin { input } else { "" };
-+        let timeout_ms = timeout_ms.unwrap_or(self.default_timeout_ms);
-+
-+        // Serialize arguments length-prefixed (u32 LE length + bytes per arg)
-+        // so that args containing any byte (including NUL) are unambiguous.
-+        let mut args: Vec<u8> = Vec::new();
-+        for arg in tool_def.command[1..].iter().chain(extra_args.iter()) {
-+            args.extend_from_slice(&(arg.len() as u32).to_le_bytes());
-+            args.extend_from_slice(arg.as_bytes());
-+        }
-+
-+        let mut stdout_ptr: usize = 0;
-+        let mut stdout_len: usize = 0;
-+        let mut stderr_ptr: usize = 0;
-+        let mut stderr_len: usize = 0;
-+
-+        // SAFETY: pointers/lengths reference live buffers for the call's
-+        // duration; the host writes output pointers into the out-params.
-+        let exit_code = unsafe {
-+            host::execute_tool(
-+                tool_name.as_ptr(),
-+                tool_name.len(),
-+                args.as_ptr(),
-+                args.len(),
-+                stdin_input.as_ptr(),
-+                stdin_input.len(),
-+                timeout_ms,
-+                &mut stdout_ptr,
-+                &mut stdout_len,
-+                &mut stderr_ptr,
-+                &mut stderr_len,
-+            )
-+        };
-+
-+        Ok(ToolOutput {
-+            stdout: read_host_string(stdout_ptr, stdout_len),
-+            stderr: read_host_string(stderr_ptr, stderr_len),
-+            exit_code,
-+            success: exit_code == 0,
-+        })
-+    }
-+
-     /// Execute a tool for formatting (returns formatted content).
-     pub fn format(
-         &self,
-@@ -292,12 +444,14 @@ impl ToolExecutor {
-     }
+         // Build command
+         let resolved_binary = self
+@@ -683,4 +720,5 @@ fn supports_native_check_version(tool: &str, output: &str) -> bool {
  }
- 
+
 +#[cfg(not(target_os = "wasi"))]
- fn read_pipe_to_string<R: Read>(mut pipe: R) -> std::io::Result<String> {
+ fn read_pipe_to_string<R: Read>(mut pipe: R, strict_utf8: bool) -> std::io::Result<String> {
      let mut buf = Vec::new();
-     pipe.read_to_end(&mut buf)?;
-     Ok(String::from_utf8_lossy(&buf).to_string())
+@@ -698,4 +736,5 @@ fn read_pipe_to_string<R: Read>(mut pipe: R, strict_utf8: bool) -> std::io::Resu
  }
- 
+
 +#[cfg(not(target_os = "wasi"))]
  fn join_reader(handle: Option<thread::JoinHandle<std::io::Result<String>>>) -> Result<String, String> {
      match handle {
-         Some(handle) => match handle.join() {
+diff --git a/src/code_block_tools/executor/host.rs b/src/code_block_tools/executor/host.rs
+new file mode 100644
+index 0000000..5ff8c2e
+--- /dev/null
++++ b/src/code_block_tools/executor/host.rs
+@@ -0,0 +1,93 @@
++//! WASI has no process spawning. Delegate code-block tools to the Go host.
++use super::{ExecutorError, ToolDefinition, ToolOutput};
++
++#[link(wasm_import_module = "rumdl")]
++unsafe extern "C" {
++    fn check_tool_exists(name_ptr: *const u8, name_len: usize) -> i32;
++    fn execute_tool(
++        name_ptr: *const u8,
++        name_len: usize,
++        args_ptr: *const u8,
++        args_len: usize,
++        stdin_ptr: *const u8,
++        stdin_len: usize,
++        timeout_ms: u64,
++        out_stdout_ptr: *mut usize,
++        out_stdout_len: *mut usize,
++        out_stderr_ptr: *mut usize,
++        out_stderr_len: *mut usize,
++    ) -> i32;
++}
++
++pub(super) fn available(name: &str) -> bool {
++    // SAFETY: name stays valid for the duration of the call.
++    !name.is_empty() && unsafe { check_tool_exists(name.as_ptr(), name.len()) != 0 }
++}
++
++/// Allocate an output buffer for the host. The guest takes ownership in take_output.
++#[unsafe(no_mangle)]
++extern "C" fn rumdl_wasm_alloc(len: usize) -> *mut u8 {
++    Box::into_raw(Box::<[u8]>::new_uninit_slice(len)).cast()
++}
++
++/// # Safety
++/// For nonempty output, the host must return a fully initialized buffer
++/// from rumdl_wasm_alloc(len) and relinquish ownership exactly once.
++unsafe fn take_output(ptr: usize, len: usize) -> Vec<u8> {
++    if len == 0 {
++        return Vec::new();
++    }
++    unsafe { Vec::from_raw_parts(ptr as *mut u8, len, len) }
++}
++
++pub(super) fn execute(
++    tool_def: &ToolDefinition,
++    input: &str,
++    is_format_mode: bool,
++    timeout_ms: u64,
++) -> Result<ToolOutput, ExecutorError> {
++    let name = &tool_def.command[0];
++    let extra_args = if is_format_mode {
++        &tool_def.format_args
++    } else {
++        &tool_def.lint_args
++    };
++    let stdin = if tool_def.stdin { input } else { "" };
++
++    // Each argument is prefixed with its little-endian u32 byte length.
++    let mut args = Vec::new();
++    for arg in tool_def.command[1..].iter().chain(extra_args) {
++        args.extend_from_slice(&(arg.len() as u32).to_le_bytes());
++        args.extend_from_slice(arg.as_bytes());
++    }
++
++    let (mut stdout_ptr, mut stdout_len) = (0, 0);
++    let (mut stderr_ptr, mut stderr_len) = (0, 0);
++    // SAFETY: input buffers and output parameters remain live for the call.
++    let exit_code = unsafe {
++        execute_tool(
++            name.as_ptr(),
++            name.len(),
++            args.as_ptr(),
++            args.len(),
++            stdin.as_ptr(),
++            stdin.len(),
++            timeout_ms,
++            &mut stdout_ptr,
++            &mut stdout_len,
++            &mut stderr_ptr,
++            &mut stderr_len,
++        )
++    };
++    // SAFETY: execute_tool returns two separately allocated, initialized buffers.
++    let stdout = unsafe { take_output(stdout_ptr, stdout_len) };
++    let stderr = unsafe { take_output(stderr_ptr, stderr_len) };
++    Ok(ToolOutput {
++        stdout: String::from_utf8(stdout).map_err(|error| ExecutorError::IoError {
++            message: format!("Tool stdout is not valid UTF-8: {error}"),
++        })?,
++        stderr: String::from_utf8_lossy(&stderr).into_owned(),
++        exit_code,
++        success: exit_code == 0,
++    })
++}
+diff --git a/src/file_processor/discovery.rs b/src/file_processor/discovery.rs
+index 542d9b5..c5d1eba 100644
+--- a/src/file_processor/discovery.rs
++++ b/src/file_processor/discovery.rs
+@@ -1492,5 +1492,5 @@ pub fn find_markdown_files(
+     let walk_threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+     walk_builder.threads(walk_threads);
+-    walk_builder.build_parallel().run(|| {
++    let make_visitor = || {
+         // Each walker thread fills its own buffer and hands it over once,
+         // when the walk drops the visitor.
+@@ -1500,5 +1500,5 @@ pub fn find_markdown_files(
+         };
+         let (walk_errors, saw_non_utf8) = (&walk_errors, &saw_non_utf8);
+-        Box::new(move |result| {
++        move |result: Result<ignore::DirEntry, ignore::Error>| {
+             match result {
+                 Ok(entry) => {
+@@ -1528,6 +1528,15 @@ pub fn find_markdown_files(
+             }
+             ignore::WalkState::Continue
+-        })
+-    });
++        }
++    };
++    // ignore's parallel walker only implements directory entries on Unix and Windows.
++    if cfg!(target_os = "wasi") {
++        let mut visit = make_visitor();
++        for entry in walk_builder.build() {
++            visit(entry);
++        }
++    } else {
++        walk_builder.build_parallel().run(|| Box::new(make_visitor()));
++    }
+     let mut walk_errors = walk_errors.into_inner().unwrap();
+     walk_errors.sort();
+diff --git a/src/utils/atomic_write.rs b/src/utils/atomic_write.rs
+index b4d4efa..48731d5 100644
+--- a/src/utils/atomic_write.rs
++++ b/src/utils/atomic_write.rs
+@@ -27,14 +27,6 @@ pub fn check_writable(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
+         return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file"));
+     }
+-    // WASI cannot read or restore host mode bits. A replacement could
+-    // make a private document readable by other users.
+-    if cfg!(target_os = "wasi") {
+-        return Err(io::Error::new(
+-            io::ErrorKind::Unsupported,
+-            "WASI cannot preserve file permissions during replacement. Use stdin or --diff.",
+-        ));
+-    }
+     // Honor an explicit read-only flag even for privileged callers.
+-    if metadata.permissions().readonly() {
++    if !cfg!(target_os = "wasi") && metadata.permissions().readonly() {
+         return Err(io::Error::new(
+             io::ErrorKind::PermissionDenied,
+@@ -65,4 +57,12 @@ pub fn write_atomically(path: &Path, content: &[u8]) -> io::Result<()> {
+     let metadata = fs::metadata(&target)?;
+     check_writable(&target, &metadata)?;
++    // WASI cannot restore mode bits after replacement. Write existing files
++    // in place to preserve permissions. This is not atomic, so defer truncation
++    // until all new bytes have been written.
++    if cfg!(target_os = "wasi") {
++        let mut file = fs::OpenOptions::new().write(true).open(&target)?;
++        file.write_all(content)?;
++        return file.set_len(content.len() as u64);
++    }
+     replace_file(&target, content, Some(metadata.permissions()))
+ }
