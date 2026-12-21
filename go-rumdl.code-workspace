@@ -19,7 +19,6 @@
     "go.lintTool": "golangci-lint-v2",
     "gopls": {
       "formatting.gofumpt": true,
-      "build.buildFlags": ["-tags=codeanalysis"],
     },
     "[markdown]": {
       "editor.formatOnSave": true,

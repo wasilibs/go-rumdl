@@ -5,84 +5,68 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"go/format"
 	"os/exec"
 	"strings"
 	"time"
 
-	wasm2go "github.com/wasilibs/go-rumdl/internal/wasm"
+	"github.com/samyfodil/wazy"
+	"github.com/samyfodil/wazy/api"
 )
 
-// HostRumdl implements the "rumdl" import module (wasm2go.Xrumdl) that the
-// guest calls to run code-block formatters/linters via host process spawning.
-// The guest lacks process support under WASI, so it delegates here.
-type HostRumdl struct {
-	mem *wasm2go.HostMemory
-	m   *wasm2go.Module // set via SetModule after New, for rumdl_wasm_alloc
+// WASI lacks process spawning. The patched guest delegates code-block tools to Go.
+func instantiateHost(ctx context.Context, rt wazy.Runtime) error {
+	host := rt.NewHostModuleBuilder("rumdl")
+	wazy.HostFunc2(host.NewFunctionBuilder(), checkToolExists).Export("check_tool_exists")
+	wazy.HostFunc11(host.NewFunctionBuilder(), executeTool).Export("execute_tool")
+	if _, err := host.Instantiate(ctx); err != nil {
+		return fmt.Errorf("instantiate rumdl host: %w", err)
+	}
+	return nil
 }
 
-func NewHostRumdl(mem *wasm2go.HostMemory) *HostRumdl {
-	return &HostRumdl{mem: mem}
-}
-
-// SetModule wires up the module whose exported allocator returns output
-// buffers. Call after New and before the guest runs.
-func (h *HostRumdl) SetModule(m *wasm2go.Module) { h.m = m }
-
-// Xcheck_tool_exists(name_ptr, name_len) -> i32 (0/1).
-//
-//nolint:revive // method name is dictated by the wasm2go Xrumdl import interface.
-func (h *HostRumdl) Xcheck_tool_exists(namePtr, nameLen int32) int32 {
-	name := string(h.mem.Read(namePtr, nameLen))
-	if toolExists(name) {
+func checkToolExists(_ context.Context, mod api.Module, ptr, length uint32) uint32 {
+	if toolExists(string(readBytes(mod, ptr, length))) {
 		return 1
 	}
 	return 0
 }
 
-// Xexecute_tool(name, args, stdin, timeout, →stdout, →stderr) -> exit_code.
-//
-//nolint:revive // method name is dictated by the wasm2go Xrumdl import interface.
-func (h *HostRumdl) Xexecute_tool(namePtr, nameLen, argsPtr, argsLen, stdinPtr, stdinLen int32, timeoutMs int64, outStdoutPtr, outStdoutLen, outStderrPtr, outStderrLen int32) int32 {
-	name := string(h.mem.Read(namePtr, nameLen))
-	args := decodeArgs(h.readBytes(argsPtr, argsLen))
-	stdin := h.readBytes(stdinPtr, stdinLen)
-
-	stdout, stderr, exitCode := runTool(context.Background(), name, args, stdin, uint64(timeoutMs)) //nolint:gosec // guest passes a non-negative timeout as u64
-
-	h.writeOutput(stdout, outStdoutPtr, outStdoutLen)
-	h.writeOutput(stderr, outStderrPtr, outStderrLen)
-	return int32(exitCode) //nolint:gosec // exit codes are small
+func executeTool(ctx context.Context, mod api.Module, namePtr, nameLen, argsPtr, argsLen, stdinPtr, stdinLen uint32, timeoutMs uint64, outStdoutPtr, outStdoutLen, outStderrPtr, outStderrLen uint32) int32 {
+	name := string(readBytes(mod, namePtr, nameLen))
+	args := decodeArgs(readBytes(mod, argsPtr, argsLen))
+	stdin := bytes.Clone(readBytes(mod, stdinPtr, stdinLen))
+	stdout, stderr, code := runTool(ctx, name, args, stdin, timeoutMs)
+	writeOutput(ctx, mod, stdout, outStdoutPtr, outStdoutLen)
+	writeOutput(ctx, mod, stderr, outStderrPtr, outStderrLen)
+	return int32(code)
 }
 
-// readBytes copies a [ptr, len) range out of guest memory. Read returns a view
-// aliasing linear memory; copying insulates callers from a later Grow (which
-// reallocates the backing slice) or an allocator write.
-func (h *HostRumdl) readBytes(ptr, length int32) []byte {
-	if length == 0 {
-		return nil
+func readBytes(mod api.Module, ptr, length uint32) []byte {
+	b, ok := mod.Memory().Read(ptr, length)
+	if !ok {
+		panic("rumdl: invalid buffer")
 	}
-	out := make([]byte, length)
-	copy(out, h.mem.Read(ptr, length))
-	return out
+	return b
 }
 
-// writeOutput allocates guest memory via the exported allocator, copies data
-// into it, and stores the resulting pointer and length at the out-param
-// addresses. A zero-length payload writes a null pointer and zero length.
-func (h *HostRumdl) writeOutput(data []byte, outPtrAddr, outLenAddr int32) {
-	if len(data) == 0 {
-		h.mem.WriteUint32Le(outPtrAddr, 0)
-		h.mem.WriteUint32Le(outLenAddr, 0)
-		return
+// The calling instance owns the allocator and frees the returned buffers.
+func writeOutput(ctx context.Context, mod api.Module, data []byte, outPtr, outLen uint32) {
+	var ptr uint32
+	if len(data) != 0 {
+		res, err := mod.ExportedFunction("rumdl_wasm_alloc").Call(ctx, uint64(len(data)))
+		if err != nil {
+			panic(err)
+		}
+		ptr = api.DecodeU32(res[0])
+		if ptr == 0 || !mod.Memory().Write(ptr, data) {
+			panic("rumdl: cannot write tool output")
+		}
 	}
-	ptr := h.m.Xrumdl_wasm_alloc(int32(len(data))) //nolint:gosec // a tool-output length fits int32
-	if ptr == 0 {
-		panic("rumdl host: rumdl_wasm_alloc returned null")
+	if !mod.Memory().WriteUint32Le(outPtr, ptr) || !mod.Memory().WriteUint32Le(outLen, uint32(len(data))) {
+		panic("rumdl: invalid output parameters")
 	}
-	h.mem.Write(ptr, data)
-	h.mem.WriteUint32Le(outPtrAddr, uint32(ptr))       //nolint:gosec // wasm address stored as u32
-	h.mem.WriteUint32Le(outLenAddr, uint32(len(data))) //nolint:gosec // an output length fits u32
 }
 
 // Tools we recognize to execute with `go run` to avoid user installation.
@@ -196,5 +180,3 @@ func stripGoRunBootstrapStderr(stderr []byte) []byte {
 
 	return bytes.TrimLeft(filtered.Bytes(), "\r\n")
 }
-
-var _ wasm2go.Xrumdl = (*HostRumdl)(nil)
