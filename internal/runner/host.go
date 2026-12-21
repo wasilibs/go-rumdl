@@ -38,6 +38,11 @@ func executeTool(ctx context.Context, mod api.Module, namePtr, nameLen, argsPtr,
 	args := decodeArgs(readBytes(mod, argsPtr, argsLen))
 	stdin := bytes.Clone(readBytes(mod, stdinPtr, stdinLen))
 	stdout, stderr, code := runTool(ctx, name, args, stdin, timeoutMs)
+	// rumdl works with LF internally and restores the document's line endings
+	// after inserting code blocks. Some formatters emit CRLF on Windows.
+	if bytes.Contains(stdout, []byte("\r\n")) {
+		stdout = bytes.ReplaceAll(stdout, []byte("\r\n"), []byte("\n"))
+	}
 	writeOutput(ctx, mod, stdout, outStdoutPtr, outStdoutLen)
 	writeOutput(ctx, mod, stderr, outStderrPtr, outStderrLen)
 	return int32(code)

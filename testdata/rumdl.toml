@@ -17,3 +17,7 @@ format = ["yamlfmt"]
 
 [code-block-tools.languages.json]
 format = ["prettier:json"]
+
+# Exercise yamlfmt's Windows default on every platform.
+[code-block-tools.tools.yamlfmt]
+command = ["yamlfmt", "-formatter", "line_ending=crlf", "-"]
