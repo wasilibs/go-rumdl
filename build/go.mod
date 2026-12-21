@@ -3,9 +3,9 @@ module build
 go 1.26.7
 
 require (
-	github.com/curioswitch/go-build v0.10.0
+	github.com/curioswitch/go-build v0.11.0
 	github.com/goyek/x v0.4.0
-	github.com/wasilibs/tools v0.0.0-20261124022220-c7820b2b76a6
+	github.com/wasilibs/tools v0.0.0-20261208031407-4ac9f8d1e3be
 )
 
 require (
@@ -26,7 +26,7 @@ require (
 	github.com/muesli/termenv v0.16.0 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
 	github.com/thlib/go-timezone-local v0.0.9 // indirect
-	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/term v0.47.0 // indirect
 	golang.org/x/text v0.43.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
