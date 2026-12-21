@@ -1,2 +1,2 @@
 * text=auto eol=lf
-*.wasm.go binary
+*.wasm binary

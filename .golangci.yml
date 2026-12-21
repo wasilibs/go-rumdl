@@ -1,8 +1,4 @@
 version: "2"
-run:
-  # Code generated from WASM too huge to analyze so we use a build tag to skip it.
-  build-tags:
-    - codeanalysis
 linters:
   enable:
     - asasalint
@@ -109,8 +105,6 @@ linters:
   exclusions:
     presets:
       - comments
-    paths:
-      - internal/wasm/.*\.wasm\.stub\.go
     rules:
       - linters:
           - errcheck
@@ -118,20 +112,15 @@ linters:
           - gosec
           - noctx
         path: _test\.go
-      # host.go is wazero glue: unavoidable uint32<->uint64 ABI conversions
-      # (G115) and intentional execution of configured tools (G204) over a
-      # self-created temp file (G304).
+      # Guest ABI conversions and intentional execution of configured tools.
       - linters:
           - gosec
         path: internal/runner/host\.go
-        text: G(115|204|304)
+        text: G(115|204)
 formatters:
   enable:
     - gci
     - gofumpt
-  exclusions:
-    paths:
-      - internal/wasm/.*\.wasm\.stub\.go
   settings:
     gci:
       sections:

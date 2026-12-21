@@ -1,0 +1,16 @@
+--- a/src/registry.rs
++++ b/src/registry.rs
+@@ -195,4 +195,13 @@
+     THE_REGISTRY_SET.call_once(|| {
+         result = registry().map(|registry: Arc<Registry>| {
++            // WASI exits only the calling instance. Release Rayon's global pool
++            // so the host can join its workers before closing shared memory.
++            unsafe extern "C" {
++                fn atexit(f: extern "C" fn()) -> i32;
++            }
++            extern "C" fn shutdown() {
++                global_registry().terminate();
++            }
++            unsafe { assert_eq!(atexit(shutdown), 0) };
+             // SAFETY: this is the only mutable access to `THE_REGISTRY`, thanks to `Once`, and
+             // `global_registry()` only takes a shared reference **after** this `call_once`.
