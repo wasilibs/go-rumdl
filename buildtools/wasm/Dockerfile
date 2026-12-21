@@ -1,4 +1,4 @@
-FROM rust:1-slim AS wasm
+FROM rust:1-slim
 
 RUN apt-get update && apt-get install -y binaryen curl git wabt
 
@@ -12,25 +12,28 @@ RUN rustup target add wasm32-wasip1-threads
 
 RUN git apply /patch.txt
 
-# Export malloc and __wasilibc_cwd so the host can point wasi-libc's working
-# directory at the process cwd (see internal/wasm/host.go SetCwd).
-ENV RUSTFLAGS="-C link-arg=--export=__wasilibc_cwd -C link-arg=--export=malloc -C opt-level=s"
-# rumdl's release profile sets strip = true, which drops the wasm metadata
-RUN cargo update && CARGO_PROFILE_RELEASE_STRIP=false cargo build --release --target wasm32-wasip1-threads --no-default-features --features wasi --bin rumdl
+# Export chdir to link wasi-libc's cwd-aware path resolution.
+ENV RUSTFLAGS="-C link-arg=--export=__wasilibc_cwd -C link-arg=--export=chdir -C link-arg=--export=malloc -C opt-level=s"
+ENV CARGO_PROFILE_RELEASE_STRIP=false
 
 SHELL ["/bin/bash", "-c"]
-RUN for f in target/wasm32-wasip1-threads/release/*.wasm; do wasm-opt -o "target/$(basename $f)" --flatten --rereloop --converge -Os "$f"; done
 
-RUN for f in target/*.wasm; do \
-      pages=$(wasm-objdump -x "$f" | grep -oE 'initial=[0-9]+' | head -1 | grep -oE '[0-9]+'); \
-      printf '// Code generated from %s. DO NOT EDIT.\n\npackage wasm2go\n\nconst initialPages = %s\n' "$(basename "$f")" "$pages" > "${f%.wasm}.memory.go"; \
-    done
+# Let the host join Rayon's workers when the WASI command exits.
+COPY buildtools/wasm/rayon.patch /rayon.patch
+RUN set -euo pipefail; \
+    cargo fetch --locked --target wasm32-wasip1-threads; \
+    id=$(cargo pkgid rayon-core); \
+    cp -r "$CARGO_HOME"/registry/src/*/"rayon-core-${id##*@}" /rayon-core; \
+    git -C /rayon-core apply /rayon.patch
 
-FROM golang:1.26-trixie
+RUN cargo --config 'paths = ["/rayon-core"]' build --locked --release --target wasm32-wasip1-threads --no-default-features --features wasi --bin rumdl
+RUN wasm-opt -Os target/wasm32-wasip1-threads/release/rumdl.wasm -o target/rumdl.wasm
 
-COPY --from=wasm /workspace/target/*.wasm /build/
-COPY --from=wasm /workspace/target/*.memory.go /build/
-SHELL ["/bin/bash", "-c"]
-RUN for f in /build/*.wasm; do go run github.com/ncruces/wasm2go@v0.4.11 -unsafe -pkg wasm2go < "$f" > "$f".go; sed -i '1i //go:build !codeanalysis' "$f".go; done
+# The main module and all worker instances import the same shared memory.
+# Match the limits in the Rust binary as they can change between releases.
+RUN set -euo pipefail; \
+    wasm-objdump -x target/rumdl.wasm | \
+    sed -nE 's/.*initial=([0-9]+) max=([0-9]+) shared <- env\.memory$/(module (memory (export "memory") \1 \2 shared))/p' | \
+    wat2wasm --enable-threads - -o target/memory.wasm
 
-CMD ["bash", "-c", "cp /build/*.go /out/"]
+CMD ["cp", "target/rumdl.wasm", "target/memory.wasm", "/out/"]
