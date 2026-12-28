@@ -1,5 +1,5 @@
-github.com/samyfodil/wazy v0.9.1 h1:I5RzK2NENTn3UF4qm6rEcbzh8VrQ7yRR2uAgl/n5ow4=
-github.com/samyfodil/wazy v0.9.1/go.mod h1:jpXcoooWi9CQPnN1fzwt/A0w3AMRn/s6PQDunF55SIM=
+github.com/samyfodil/wazy v0.10.0 h1:decqajkp9N8H3AzjsEXfqfTkwgpwDCmf/LQQGBWip5U=
+github.com/samyfodil/wazy v0.10.0/go.mod h1:jpXcoooWi9CQPnN1fzwt/A0w3AMRn/s6PQDunF55SIM=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 github.com/tetratelabs/wazero v1.12.0 h1:DuWcpNu/FzgEXgGBDp8J1Spc+CWOvvtvVyjKlaZopYU=
